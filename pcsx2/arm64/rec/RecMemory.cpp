@@ -580,59 +580,59 @@ void armRecEmitSWR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
 	BumpCycle();
 }
 
+namespace
+{
+	// Matches R5900OpcodeImpl.cpp SDL/SDR exactly. Inline JIT RMW still misbehaves
+	// on GT4 (needs proper testing); helper keeps the rec dispatch native-shaped.
+	static const u64 SDL_MASK[8] = {
+		0xffffffffffffff00ULL, 0xffffffffffff0000ULL, 0xffffffffff000000ULL, 0xffffffff00000000ULL,
+		0xffffff0000000000ULL, 0xffff000000000000ULL, 0xff00000000000000ULL, 0x0000000000000000ULL};
+	static const u64 SDR_MASK[8] = {
+		0x0000000000000000ULL, 0x00000000000000ffULL, 0x000000000000ffffULL, 0x0000000000ffffffULL,
+		0x00000000ffffffffULL, 0x000000ffffffffffULL, 0x0000ffffffffffffULL, 0x00ffffffffffffffULL};
+	static const u8 SDL_SHIFT[8] = {56, 48, 40, 32, 24, 16, 8, 0};
+	static const u8 SDR_SHIFT[8] = {0, 8, 16, 24, 32, 40, 48, 56};
+
+	void HelperSDL(u32 addr, u64 rt)
+	{
+		const u32 shift = addr & 7;
+		u64 mem = memRead64(addr & ~7);
+		mem = (rt >> SDL_SHIFT[shift]) | (mem & SDL_MASK[shift]);
+		memWrite64(addr & ~7, mem);
+	}
+
+	void HelperSDR(u32 addr, u64 rt)
+	{
+		const u32 shift = addr & 7;
+		u64 mem = memRead64(addr & ~7);
+		mem = (rt << SDR_SHIFT[shift]) | (mem & SDR_MASK[shift]);
+		memWrite64(addr & ~7, mem);
+	}
+
+	void EmitUnalignedStoreDoubleHelper(u32 rs, u32 rt, s32 imm, void (*fn)(u32, u64))
+	{
+		(void)imm;
+		EmitAddress(rs, imm);
+		armAsm->Mov(w0, w2);
+		if (rt == 0)
+			armAsm->Mov(x1, 0);
+		else
+			armAsm->Ldr(x1, MemOperand(x19, rt * 16));
+		armEmitCall(reinterpret_cast<const void*>(fn));
+		BumpCycle();
+	}
+}
+
 void armRecEmitSDL(u32 guest_pc, u32 rs, u32 rt, s32 imm)
 {
-	Label loaded, stored;
-	EmitAddress(rs, imm);
-	armAsm->Mov(w22, w2);
-	armAsm->And(w21, w2, 7);
-	armAsm->Bic(w2, w2, 7);
-	EmitLoadBits(guest_pc, 64, false, &loaded);
-	armAsm->Bind(&loaded);
-	armAsm->Lsl(w21, w21, 3);
-	if (rt == 0)
-		armAsm->Mov(x1, 0);
-	else
-		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
-	armAsm->Mov(x3, 56);
-	armAsm->Sub(x3, x3, x21); // 56 - shift8
-	armAsm->Lsr(x1, x1, x3); // Rt >> (56 - shift8)
-	armAsm->Add(w8, w21, 8); // shift8 + 8
-	armAsm->Mov(x3, ~u64{0});
-	armAsm->Lsl(x3, x3, x8); // ~0 << (shift8 + 8)
-	armAsm->And(x0, x0, x3);
-	armAsm->Orr(x1, x0, x1);
-	armAsm->Bic(w2, w22, 7);
-	EmitStoreBits(guest_pc, 64, &stored);
-	armAsm->Bind(&stored);
-	BumpCycle();
+	(void)guest_pc;
+	EmitUnalignedStoreDoubleHelper(rs, rt, imm, &HelperSDL);
 }
 
 void armRecEmitSDR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
 {
-	Label loaded, stored;
-	EmitAddress(rs, imm);
-	armAsm->Mov(w22, w2);
-	armAsm->And(w21, w2, 7);
-	armAsm->Bic(w2, w2, 7);
-	EmitLoadBits(guest_pc, 64, false, &loaded);
-	armAsm->Bind(&loaded);
-	armAsm->Lsl(w21, w21, 3);
-	if (rt == 0)
-		armAsm->Mov(x1, 0);
-	else
-		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
-	armAsm->Lsl(x1, x1, x21);
-	armAsm->Mov(x3, 64);
-	armAsm->Sub(x3, x3, x21);
-	armAsm->Mov(x8, ~u64{0});
-	armAsm->Lsr(x8, x8, x3);
-	armAsm->And(x0, x0, x8);
-	armAsm->Orr(x1, x0, x1);
-	armAsm->Bic(w2, w22, 7);
-	EmitStoreBits(guest_pc, 64, &stored);
-	armAsm->Bind(&stored);
-	BumpCycle();
+	(void)guest_pc;
+	EmitUnalignedStoreDoubleHelper(rs, rt, imm, &HelperSDR);
 }
 
 void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, u32 guest_addr, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr)
