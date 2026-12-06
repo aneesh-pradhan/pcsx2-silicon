@@ -2713,9 +2713,12 @@ void VMManager::InitializeCPUProviders()
 	CpuMicroVU0.Reserve();
 	CpuMicroVU1.Reserve();
 #else
-	// Despite not having any VU recompilers on ARM64, therefore no MTVU,
-	// we still need the thread alive. Otherwise the read and write positions
-	// of the ring buffer wont match, and various systems in the emulator end up deadlocked.
+	recCpu.Reserve();
+	psxRec.Reserve();
+	ArmCpuVU0.Reserve();
+	ArmCpuVU1.Reserve();
+
+	// MTVU still needs its thread so the ring buffer positions stay in sync.
 	vu1Thread.Open();
 #endif
 
@@ -2737,8 +2740,11 @@ void VMManager::ShutdownCPUProviders()
 	psxRec.Shutdown();
 	recCpu.Shutdown();
 #else
-	// See the comment in the InitializeCPUProviders for an explaination why we
-	// still need to manage the MTVU thread.
+	ArmCpuVU1.Shutdown();
+	ArmCpuVU0.Shutdown();
+	psxRec.Shutdown();
+	recCpu.Shutdown();
+
 	if (vu1Thread.IsOpen())
 		vu1Thread.WaitVU();
 #endif
@@ -2762,11 +2768,10 @@ void VMManager::UpdateCPUImplementations()
 	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
 	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 #else
-	Cpu = &intCpu;
-	psxCpu = &psxInt;
-
-	CpuVU0 = &CpuIntVU0;
-	CpuVU1 = &CpuIntVU1;
+	Cpu = CHECK_EEREC ? &recCpu : &intCpu;
+	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
+	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&ArmCpuVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
+	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&ArmCpuVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 #endif
 }
 
@@ -2779,6 +2784,9 @@ void VMManager::Internal::ClearCPUExecutionCaches()
 	// mVU's VU0 needs to be properly initialized for macro mode even if it's not used for micro mode!
 	if (CHECK_EEREC && !EmuConfig.Cpu.Recompiler.EnableVU0)
 		CpuMicroVU0.Reset();
+#elif !defined(_M_X86)
+	if (CHECK_EEREC && !EmuConfig.Cpu.Recompiler.EnableVU0)
+		ArmCpuVU0.Reset();
 #endif
 
 	CpuVU0->Reset();

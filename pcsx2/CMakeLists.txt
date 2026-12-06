@@ -1055,6 +1055,12 @@ set(pcsx2arm64Sources
 	arm64/Vif_Dynarec.cpp
 	arm64/Vif_UnpackNEON.cpp
 	arm64/RecStubs.cpp
+	arm64/rec/RecCore.cpp
+	arm64/rec/RecMemory.cpp
+	arm64/rec/iR3000A.cpp
+	arm64/rec/iR5900.cpp
+	arm64/rec/iR5900Fallback.cpp
+	arm64/rec/microVU.cpp
 	)
 
 set(pcsx2arm64Headers

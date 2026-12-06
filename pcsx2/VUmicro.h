@@ -158,6 +158,46 @@ public:
 	void ResumeXGkick() override;
 };
 
+#if !defined(_M_X86)
+class ArmMicroVU0 final : public BaseVUmicroCPU
+{
+public:
+	ArmMicroVU0();
+
+	const char* GetShortName() const override;
+	const char* GetLongName() const override;
+
+	void Reserve();
+	void Shutdown() override;
+	void Reset() override;
+	void SetStartPC(u32 startPC) override;
+	void Execute(u32 cycles) override;
+	void Step() override;
+	void Clear(u32 Addr, u32 Size) override;
+};
+
+class ArmMicroVU1 final : public BaseVUmicroCPU
+{
+public:
+	ArmMicroVU1();
+
+	const char* GetShortName() const override;
+	const char* GetLongName() const override;
+
+	void Reserve();
+	void Shutdown() override;
+	void Reset() override;
+	void SetStartPC(u32 startPC) override;
+	void Execute(u32 cycles) override;
+	void Step() override;
+	void Clear(u32 Addr, u32 Size) override;
+	void ResumeXGkick() override;
+};
+
+extern ArmMicroVU0 ArmCpuVU0;
+extern ArmMicroVU1 ArmCpuVU1;
+#endif
+
 extern InterpVU0 CpuIntVU0;
 extern InterpVU1 CpuIntVU1;
 
