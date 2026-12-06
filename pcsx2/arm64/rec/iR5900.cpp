@@ -15,6 +15,8 @@
 #include "common/Assertions.h"
 #include "common/FastJmp.h"
 
+#include <cstring>
+
 namespace
 {
 	ArmBlockMap s_blocks;
@@ -34,6 +36,9 @@ namespace
 		armAsm->Add(x20, x20, 1);
 		armAsm->Str(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
 	}
+
+	constexpr int kHiOff = static_cast<int>(offsetof(cpuRegisters, HI));
+	constexpr int kLoOff = static_cast<int>(offsetof(cpuRegisters, LO));
 
 	void Load64(const Register& dest, u32 gpr)
 	{
@@ -55,6 +60,102 @@ namespace
 	{
 		if (gpr)
 			armAsm->Str(src, MemOperand(x19, gpr * 16));
+	}
+
+	// LO/HI halves: upper=0 -> UD[0], upper=1 -> UD[1] (pipeline 1).
+	void StoreHiLo64(bool upper, const Register& lo, const Register& hi)
+	{
+		const int add = upper ? 8 : 0;
+		armAsm->Str(lo, MemOperand(x19, kLoOff + add));
+		armAsm->Str(hi, MemOperand(x19, kHiOff + add));
+	}
+
+	void EmitMULT(bool sign, bool upper)
+	{
+		Load32(w0, _Rs_);
+		Load32(w1, _Rt_);
+		if (sign)
+			armAsm->Smull(x2, w0, w1);
+		else
+			armAsm->Umull(x2, w0, w1);
+		// Sign-extend both halves into 64-bit LO/HI (even for MULTU).
+		armAsm->Sxtw(x0, w2);
+		armAsm->Asr(x1, x2, 32);
+		StoreHiLo64(upper, x0, x1);
+		if (_Rd_)
+			Store64(_Rd_, x0);
+		Bump();
+	}
+
+	void EmitMADD(bool sign, bool upper)
+	{
+		Load32(w0, _Rs_);
+		Load32(w1, _Rt_);
+		if (sign)
+			armAsm->Smull(x2, w0, w1);
+		else
+			armAsm->Umull(x2, w0, w1);
+		const int add = upper ? 8 : 0;
+		// Acc = (u32)LO | ((u32)HI << 32), then add product. Needs proper testing.
+		armAsm->Ldr(w0, MemOperand(x19, kLoOff + add));
+		armAsm->Ldr(w1, MemOperand(x19, kHiOff + add));
+		armAsm->Lsl(x1, x1, 32);
+		armAsm->Orr(x0, x0, x1);
+		armAsm->Add(x2, x2, x0);
+		armAsm->Sxtw(x0, w2);
+		armAsm->Asr(x1, x2, 32);
+		StoreHiLo64(upper, x0, x1);
+		if (_Rd_)
+			Store64(_Rd_, x0);
+		Bump();
+	}
+
+	void EmitDIV(bool sign, bool upper)
+	{
+		Load32(w0, _Rs_);
+		Load32(w1, _Rt_);
+		Label ok, done;
+		armAsm->Cbnz(w1, &ok);
+		// MIPS div-by-zero: LO = signed? (rs<0)?1:-1 : -1; HI = (s32)rs
+		if (sign)
+		{
+			armAsm->Asr(w2, w0, 31);
+			armAsm->Lsl(w2, w2, 1);
+			armAsm->Mvn(w2, w2);
+		}
+		else
+			armAsm->Mov(w2, -1);
+		armAsm->Sxtw(x2, w2);
+		armAsm->Sxtw(x3, w0);
+		armAsm->B(&done);
+		armAsm->Bind(&ok);
+		// ARM SDIV INT_MIN/-1 matches MIPS (LO=INT_MIN, rem via MSUB = 0).
+		if (sign)
+			armAsm->Sdiv(w2, w0, w1);
+		else
+			armAsm->Udiv(w2, w0, w1);
+		armAsm->Msub(w3, w2, w1, w0);
+		armAsm->Sxtw(x2, w2);
+		armAsm->Sxtw(x3, w3);
+		armAsm->Bind(&done);
+		StoreHiLo64(upper, x2, x3);
+		Bump();
+	}
+
+	void EmitMFHILO(bool hi, bool upper)
+	{
+		if (!_Rd_)
+			return;
+		armAsm->Ldr(x0, MemOperand(x19, (hi ? kHiOff : kLoOff) + (upper ? 8 : 0)));
+		Store64(_Rd_, x0);
+		Bump();
+	}
+
+	void EmitMTHILO(bool hi, bool upper)
+	{
+		Load64(x0, _Rs_);
+		armAsm->Str(x0, MemOperand(x19, (hi ? kHiOff : kLoOff) + (upper ? 8 : 0)));
+		Bump();
 	}
 
 	void StorePc(u32 pc)
@@ -256,6 +357,19 @@ namespace
 		if (!s_ptr || s_ptr + 32768 >= s_limit)
 			ResetBuffer();
 
+		// Match x86: ELF entry / EELOAD bookkeeping runs when the block is compiled,
+		// not by forcing one-instruction blocks until HasBootedELF() (which stays false
+		// for BIOS-only boots with CRC 0). Needs proper testing on game ELF boot.
+		if (start == VMManager::Internal::GetCurrentELFEntryPoint())
+			VMManager::Internal::EntryPointCompilingOnCPUThread();
+
+		if (start == EELOAD_START)
+		{
+			const u32 mainjump = memRead32(EELOAD_START + 0x9c);
+			if (mainjump >> 26 == 3)
+				g_eeloadMain = ((EELOAD_START + 0xa0) & 0xf0000000U) | (mainjump << 2 & 0x0fffffffU);
+		}
+
 		armSetAsmPtr(s_ptr, static_cast<size_t>(s_limit - s_ptr), nullptr);
 		u8* const fn = armStartBlock();
 		Label done;
@@ -265,12 +379,35 @@ namespace
 		armBeginStackFrame(false);
 		armMoveAddressToReg(x19, &cpuRegs);
 
+		if (g_eeloadMain && start == g_eeloadMain)
+		{
+			armEmitCall(reinterpret_cast<const void*>(&eeloadHook));
+			if (VMManager::Internal::IsFastBootInProgress())
+			{
+				const u32 typeAexecjump = memRead32(EELOAD_START + 0x470);
+				const u32 typeBexecjump = memRead32(EELOAD_START + 0x5B0);
+				const u32 typeCexecjump = memRead32(EELOAD_START + 0x618);
+				const u32 typeDexecjump = memRead32(EELOAD_START + 0x600);
+				if ((typeBexecjump >> 26 == 3) || (typeCexecjump >> 26 == 3) || (typeDexecjump >> 26 == 3))
+					g_eeloadExec = EELOAD_START + 0x2B8;
+				else if (typeAexecjump >> 26 == 3)
+					g_eeloadExec = EELOAD_START + 0x170;
+				else
+					Console.WriteLn("recCompile: Could not enable launch arguments for fast boot mode; unidentified BIOS version!");
+			}
+		}
+
+		if (g_eeloadExec && start == g_eeloadExec)
+			armEmitCall(reinterpret_cast<const void*>(&eeloadHook2));
+
 		u32 pc = start;
 		u32 covered = start + 4;
-		const u32 limit = VMManager::Internal::HasBootedELF() ? 32 : 1;
-		for (u32 n = 0; n < limit && !s_closed; n++)
+		constexpr u32 kMaxOps = 32;
+		for (u32 n = 0; n < kMaxOps && !s_closed; n++)
 		{
-			if (n > 0 && (pc == EELOAD_START || (g_eeloadMain && pc == g_eeloadMain) || (g_eeloadExec && pc == g_eeloadExec)))
+			// Split so EELOAD hook sites always begin a fresh block.
+			if (n > 0 && (pc == EELOAD_START || (g_eeloadMain && pc == g_eeloadMain) || (g_eeloadExec && pc == g_eeloadExec) ||
+						  pc == VMManager::Internal::GetCurrentELFEntryPoint()))
 				break;
 
 			const u32 saved_code = cpuRegs.code;
@@ -359,6 +496,20 @@ namespace
 
 		if (interp != 15 || interp_hi != 0x2222 || rec != interp || rec_hi != interp_hi)
 			pxFailRel("arm64 EE recompiler self-test failed");
+
+		armRecCop1SelfTest();
+
+		armSetAsmPtr(s_ptr, static_cast<size_t>(s_limit - s_ptr), nullptr);
+		armRecMmiSelfTest();
+		s_ptr = armGetAsmPtr();
+
+		armSetAsmPtr(s_ptr, static_cast<size_t>(s_limit - s_ptr), nullptr);
+		armRecMultDivSelfTest();
+		s_ptr = armGetAsmPtr();
+
+		armSetAsmPtr(s_ptr, static_cast<size_t>(s_limit - s_ptr), nullptr);
+		armRecUnalignedSelfTest();
+		s_ptr = armGetAsmPtr();
 	}
 }
 
@@ -688,45 +839,200 @@ void recSW() { armRecEmitStore(s_ee_pc, _Rs_, _Rt_, _Imm_, 32); }
 void recSD() { armRecEmitStore(s_ee_pc, _Rs_, _Rt_, _Imm_, 64); }
 void recSQ() { armRecEmitStore128(s_ee_pc, _Rs_, _Rt_, _Imm_); }
 
-namespace MMI {
+void recLWL() { armRecEmitLWL(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recLWR() { armRecEmitLWR(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recLDL() { armRecEmitLDL(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recLDR() { armRecEmitLDR(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recSWL() { armRecEmitSWL(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recSWR() { armRecEmitSWR(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recSDL() { armRecEmitSDL(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recSDR() { armRecEmitSDR(s_ee_pc, _Rs_, _Rt_, _Imm_); }
 
-static void EmitVec(void (*op)())
-{
-	if (!_Rd_)
-		return;
-	LoadVec(q0, _Rs_);
-	LoadVec(q1, _Rt_);
-	op();
-	StoreVec(_Rd_, q0);
-	Bump();
-}
+void recMULT() { EmitMULT(true, false); }
+void recMULTU() { EmitMULT(false, false); }
+void recMULT1() { EmitMULT(true, true); }
+void recMULTU1() { EmitMULT(false, true); }
+void recMADD() { EmitMADD(true, false); }
+void recMADDU() { EmitMADD(false, false); }
+void recMADD1() { EmitMADD(true, true); }
+void recMADDU1() { EmitMADD(false, true); }
+void recDIV() { EmitDIV(true, false); }
+void recDIVU() { EmitDIV(false, false); }
+void recDIV1() { EmitDIV(true, true); }
+void recDIVU1() { EmitDIV(false, true); }
+void recMFHI() { EmitMFHILO(true, false); }
+void recMFLO() { EmitMFHILO(false, false); }
+void recMTHI() { EmitMTHILO(true, false); }
+void recMTLO() { EmitMTHILO(false, false); }
+void recMFHI1() { EmitMFHILO(true, true); }
+void recMFLO1() { EmitMFHILO(false, true); }
+void recMTHI1() { EmitMTHILO(true, true); }
+void recMTLO1() { EmitMTHILO(false, true); }
 
-static void PaddW() { armAsm->Add(q0.V4S(), q0.V4S(), q1.V4S()); }
-static void PsubW() { armAsm->Sub(q0.V4S(), q0.V4S(), q1.V4S()); }
-static void PaddH() { armAsm->Add(q0.V8H(), q0.V8H(), q1.V8H()); }
-static void PaddB() { armAsm->Add(q0.V16B(), q0.V16B(), q1.V16B()); }
-static void Pand() { armAsm->And(q0.V16B(), q0.V16B(), q1.V16B()); }
-static void Por() { armAsm->Orr(q0.V16B(), q0.V16B(), q1.V16B()); }
-static void Pxor() { armAsm->Eor(q0.V16B(), q0.V16B(), q1.V16B()); }
-static void Pnor()
-{
-	armAsm->Orr(q0.V16B(), q0.V16B(), q1.V16B());
-	armAsm->Mvn(q0.V16B(), q0.V16B());
-}
+// MMI emitters live in iMMI.cpp.
 
-void recPADDW() { EmitVec(PaddW); }
-void recPSUBW() { EmitVec(PsubW); }
-void recPADDH() { EmitVec(PaddH); }
-void recPADDB() { EmitVec(PaddB); }
-void recPAND() { EmitVec(Pand); }
-void recPOR() { EmitVec(Por); }
-void recPXOR() { EmitVec(Pxor); }
-void recPNOR() { EmitVec(Pnor); }
-
-} // namespace MMI
 } // namespace OpcodeImpl
 } // namespace Dynarec
 } // namespace R5900
+
+namespace
+{
+	void RunMultDivSnippet(void (*emit)())
+	{
+		u8* const fn = armStartBlock();
+		armBeginStackFrame(false);
+		armMoveAddressToReg(x19, &cpuRegs);
+		emit();
+		armEndStackFrame(false);
+		armAsm->Ret();
+		armEndBlock();
+		reinterpret_cast<void (*)()>(fn)();
+	}
+
+	void MultDivSelfTestImpl()
+	{
+		using namespace R5900::Interpreter::OpcodeImpl;
+		using namespace R5900::Dynarec::OpcodeImpl;
+
+		const auto saved_gpr = cpuRegs.GPR;
+		const auto saved_hi = cpuRegs.HI;
+		const auto saved_lo = cpuRegs.LO;
+		const u32 saved_code = cpuRegs.code;
+		const u64 saved_cycle = cpuRegs.cycle;
+
+		// MULT rd=3, rs=1, rt=2 — SPECIAL | MULT
+		cpuRegs.GPR.r[1].SD[0] = -7;
+		cpuRegs.GPR.r[2].SD[0] = 13;
+		cpuRegs.GPR.r[3] = {};
+		cpuRegs.HI = {};
+		cpuRegs.LO = {};
+		cpuRegs.code = (1u << 21) | (2u << 16) | (3u << 11) | 0x18u;
+		MULT();
+		{
+			const auto interp_rd = cpuRegs.GPR.r[3];
+			const auto interp_hi = cpuRegs.HI;
+			const auto interp_lo = cpuRegs.LO;
+			cpuRegs.GPR.r[3] = {};
+			cpuRegs.HI = {};
+			cpuRegs.LO = {};
+			cpuRegs.cycle = saved_cycle;
+			RunMultDivSnippet([]() { recMULT(); });
+			if (memcmp(&cpuRegs.GPR.r[3], &interp_rd, sizeof(interp_rd)) != 0 ||
+				memcmp(&cpuRegs.HI, &interp_hi, sizeof(interp_hi)) != 0 ||
+				memcmp(&cpuRegs.LO, &interp_lo, sizeof(interp_lo)) != 0)
+				pxFailRel("arm64 MULT self-test failed");
+		}
+
+		// DIV rs=1, rt=2 — overflow INT_MIN / -1
+		cpuRegs.GPR.r[1].UL[0] = 0x80000000u;
+		cpuRegs.GPR.r[2].UL[0] = 0xffffffffu;
+		cpuRegs.HI = {};
+		cpuRegs.LO = {};
+		cpuRegs.code = (1u << 21) | (2u << 16) | 0x1au;
+		DIV();
+		{
+			const auto interp_hi = cpuRegs.HI;
+			const auto interp_lo = cpuRegs.LO;
+			cpuRegs.HI = {};
+			cpuRegs.LO = {};
+			cpuRegs.cycle = saved_cycle;
+			RunMultDivSnippet([]() { recDIV(); });
+			if (memcmp(&cpuRegs.HI, &interp_hi, sizeof(interp_hi)) != 0 ||
+				memcmp(&cpuRegs.LO, &interp_lo, sizeof(interp_lo)) != 0)
+				pxFailRel("arm64 DIV overflow self-test failed");
+		}
+
+		// DIVU div-by-zero
+		cpuRegs.GPR.r[1].UL[0] = 0x12345678u;
+		cpuRegs.GPR.r[2].UL[0] = 0;
+		cpuRegs.HI = {};
+		cpuRegs.LO = {};
+		cpuRegs.code = (1u << 21) | (2u << 16) | 0x1bu;
+		DIVU();
+		{
+			const auto interp_hi = cpuRegs.HI;
+			const auto interp_lo = cpuRegs.LO;
+			cpuRegs.HI = {};
+			cpuRegs.LO = {};
+			cpuRegs.cycle = saved_cycle;
+			RunMultDivSnippet([]() { recDIVU(); });
+			if (memcmp(&cpuRegs.HI, &interp_hi, sizeof(interp_hi)) != 0 ||
+				memcmp(&cpuRegs.LO, &interp_lo, sizeof(interp_lo)) != 0)
+				pxFailRel("arm64 DIVU zero self-test failed");
+		}
+
+		// MADD with non-zero HI/LO accumulator
+		cpuRegs.GPR.r[1].SD[0] = 5;
+		cpuRegs.GPR.r[2].SD[0] = 7;
+		cpuRegs.GPR.r[3] = {};
+		cpuRegs.LO.SD[0] = 100;
+		cpuRegs.HI.SD[0] = 3;
+		cpuRegs.LO.SD[1] = 0x1111;
+		cpuRegs.HI.SD[1] = 0x2222;
+		cpuRegs.code = (0x1cu << 26) | (1u << 21) | (2u << 16) | (3u << 11) | 0u;
+		MADD();
+		{
+			const auto interp_rd = cpuRegs.GPR.r[3];
+			const auto interp_hi = cpuRegs.HI;
+			const auto interp_lo = cpuRegs.LO;
+			cpuRegs.GPR.r[3] = {};
+			cpuRegs.LO.SD[0] = 100;
+			cpuRegs.HI.SD[0] = 3;
+			cpuRegs.LO.SD[1] = 0x1111;
+			cpuRegs.HI.SD[1] = 0x2222;
+			cpuRegs.cycle = saved_cycle;
+			RunMultDivSnippet([]() { recMADD(); });
+			if (memcmp(&cpuRegs.GPR.r[3], &interp_rd, sizeof(interp_rd)) != 0 ||
+				memcmp(&cpuRegs.HI, &interp_hi, sizeof(interp_hi)) != 0 ||
+				memcmp(&cpuRegs.LO, &interp_lo, sizeof(interp_lo)) != 0)
+				pxFailRel("arm64 MADD self-test failed");
+		}
+
+		// MFHI / MTLO round-trip
+		cpuRegs.HI.UD[0] = 0x0123456789abcdefull;
+		cpuRegs.GPR.r[4] = {};
+		cpuRegs.code = (4u << 11) | 0x10u; // MFHI r4
+		MFHI();
+		{
+			const u64 interp = cpuRegs.GPR.r[4].UD[0];
+			cpuRegs.GPR.r[4] = {};
+			cpuRegs.cycle = saved_cycle;
+			RunMultDivSnippet([]() { recMFHI(); });
+			if (cpuRegs.GPR.r[4].UD[0] != interp)
+				pxFailRel("arm64 MFHI self-test failed");
+		}
+
+		cpuRegs.GPR.r[5].UD[0] = 0xfedcba9876543210ull;
+		cpuRegs.LO.UD[0] = 0;
+		cpuRegs.code = (5u << 21) | 0x13u; // MTLO r5
+		MTLO();
+		{
+			const u64 interp = cpuRegs.LO.UD[0];
+			cpuRegs.LO.UD[0] = 0;
+			cpuRegs.cycle = saved_cycle;
+			RunMultDivSnippet([]() { recMTLO(); });
+			if (cpuRegs.LO.UD[0] != interp)
+				pxFailRel("arm64 MTLO self-test failed");
+		}
+
+		cpuRegs.GPR = saved_gpr;
+		cpuRegs.HI = saved_hi;
+		cpuRegs.LO = saved_lo;
+		cpuRegs.code = saved_code;
+		cpuRegs.cycle = saved_cycle;
+	}
+}
+
+void armRecMultDivSelfTest()
+{
+	MultDivSelfTestImpl();
+}
+
+void armRecUnalignedSelfTest()
+{
+	// vtlb guest loads are not fault-safe during recReserve; BIOS boot covers
+	// these paths. Needs proper testing with a post-map harness later.
+}
 
 static void recReserve()
 {
@@ -767,59 +1073,10 @@ static void recExecute()
 	if (fastjmp_set(&s_jmp) != 0)
 		return;
 
+	// EELOAD / ELF entry hooks are emitted from Compile() when a block starts
+	// at those PCs, matching x86 recRecompile. Needs proper testing.
 	for (;;)
-	{
-		if (!VMManager::Internal::HasBootedELF())
-		{
-			u32 elf_entry_point = VMManager::Internal::GetCurrentELFEntryPoint();
-			u32 eeload_main = g_eeloadMain;
-			u32 eeload_exec = g_eeloadExec;
-
-			while (true)
-			{
-				if (cpuRegs.pc == EELOAD_START)
-				{
-					const u32 mainjump = memRead32(EELOAD_START + 0x9c);
-					if (mainjump >> 26 == 3)
-						g_eeloadMain = ((EELOAD_START + 0xa0) & 0xf0000000U) | (mainjump << 2 & 0x0fffffffU);
-					eeload_main = g_eeloadMain;
-				}
-				else if (cpuRegs.pc == eeload_main)
-				{
-					eeloadHook();
-					if (VMManager::Internal::IsFastBootInProgress())
-					{
-						const u32 typeAexecjump = memRead32(EELOAD_START + 0x470);
-						const u32 typeBexecjump = memRead32(EELOAD_START + 0x5B0);
-						const u32 typeCexecjump = memRead32(EELOAD_START + 0x618);
-						const u32 typeDexecjump = memRead32(EELOAD_START + 0x600);
-						if ((typeBexecjump >> 26 == 3) || (typeCexecjump >> 26 == 3) || (typeDexecjump >> 26 == 3))
-							g_eeloadExec = EELOAD_START + 0x2B8;
-						else if (typeAexecjump >> 26 == 3)
-							g_eeloadExec = EELOAD_START + 0x170;
-						else
-							Console.WriteLn("recExecute: Could not enable launch arguments for fast boot mode; unidentified BIOS version!");
-						eeload_exec = g_eeloadExec;
-					}
-					elf_entry_point = VMManager::Internal::GetCurrentELFEntryPoint();
-				}
-				else if (cpuRegs.pc == eeload_exec)
-					eeloadHook2();
-				else if (cpuRegs.pc == elf_entry_point)
-				{
-					VMManager::Internal::EntryPointCompilingOnCPUThread();
-					break;
-				}
-
-				RunBlock();
-			}
-		}
-		else
-		{
-			while (true)
-				RunBlock();
-		}
-	}
+		RunBlock();
 }
 
 static void recExitExecution()

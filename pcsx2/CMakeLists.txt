@@ -1060,6 +1060,8 @@ set(pcsx2arm64Sources
 	arm64/rec/iR3000A.cpp
 	arm64/rec/iR5900.cpp
 	arm64/rec/iR5900Fallback.cpp
+	arm64/rec/iFPU.cpp
+	arm64/rec/iMMI.cpp
 	arm64/rec/microVU.cpp
 	)
 

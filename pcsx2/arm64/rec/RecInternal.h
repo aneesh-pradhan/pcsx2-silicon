@@ -13,8 +13,22 @@ void armRecEmitStore(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits);
 void armRecEmitLoad128(u32 guest_pc, u32 rs, u32 rt, s32 imm);
 void armRecEmitStore128(u32 guest_pc, u32 rs, u32 rt, s32 imm);
 
+// Unaligned LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR. x21/x22 park shift/addr across mem calls.
+void armRecEmitLWL(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitLWR(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitLDL(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitLDR(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitSWL(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitSWR(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitSDL(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitSDR(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+
 void armRecInitStubs();
 void armRecResetBackpatch();
+void armRecCop1SelfTest();
+void armRecMmiSelfTest();
+void armRecMultDivSelfTest();
+void armRecUnalignedSelfTest();
 
 // Runs one interpreter opcode the way execI would: pc is already the delay-slot
 // address (instr_pc + 4). Returns 1 when the helper changed pc again.

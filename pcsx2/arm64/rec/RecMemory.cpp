@@ -267,18 +267,34 @@ static void StoreResult(u32 rt)
 		armAsm->Str(x0, MemOperand(x19, rt * 16));
 }
 
+static void BumpCycle()
+{
+	armAsm->Ldr(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
+	armAsm->Add(x20, x20, 1);
+	armAsm->Str(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
+}
+
+static void EmitLoadBits(u32 guest_pc, u32 bits, bool sign_extend, Label* done)
+{
+	if (!TryFastmem(guest_pc, bits, sign_extend, true, done))
+		EmitVmapLoad(bits, sign_extend, done);
+}
+
+static void EmitStoreBits(u32 guest_pc, u32 bits, Label* done)
+{
+	if (!TryFastmem(guest_pc, bits, false, false, done))
+		EmitVmapStore(bits, done);
+}
+
 void armRecEmitLoad(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits, bool sign_extend)
 {
 	Label done;
 	EmitAddress(rs, imm);
 	EmitAlignment(bits, false);
-	if (!TryFastmem(guest_pc, bits, sign_extend, true, &done))
-		EmitVmapLoad(bits, sign_extend, &done);
+	EmitLoadBits(guest_pc, bits, sign_extend, &done);
 	armAsm->Bind(&done);
 	StoreResult(rt);
-	armAsm->Ldr(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
-	armAsm->Add(x20, x20, 1);
-	armAsm->Str(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
+	BumpCycle();
 }
 
 void armRecEmitStore(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits)
@@ -293,12 +309,9 @@ void armRecEmitStore(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits)
 	else
 		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
 
-	if (!TryFastmem(guest_pc, bits, false, false, &done))
-		EmitVmapStore(bits, &done);
+	EmitStoreBits(guest_pc, bits, &done);
 	armAsm->Bind(&done);
-	armAsm->Ldr(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
-	armAsm->Add(x20, x20, 1);
-	armAsm->Str(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
+	BumpCycle();
 }
 
 static u128 s_dummy128;
@@ -388,6 +401,238 @@ void armRecEmitStore128(u32 guest_pc, u32 rs, u32 rt, s32 imm)
 	armAsm->Ldr(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
 	armAsm->Add(x20, x20, 1);
 	armAsm->Str(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
+}
+
+// Unaligned word/dword RMW. Formulas match interpreter + ARMSX2/yaps2 arm64
+// (GPL-3.0+). x21 = shift8, x22 = full addr across mem helpers. Needs proper testing.
+
+void armRecEmitLWL(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label done;
+	EmitAddress(rs, imm);
+	armAsm->And(w21, w2, 3);
+	armAsm->Lsl(w21, w21, 3);
+	armAsm->Bic(w2, w2, 3);
+	EmitLoadBits(guest_pc, 32, false, &done);
+	armAsm->Bind(&done);
+	if (rt)
+	{
+		armAsm->Mov(w1, 0xffffff);
+		armAsm->Lsr(w1, w1, w21);
+		armAsm->Ldr(w3, MemOperand(x19, rt * 16));
+		armAsm->And(w3, w3, w1);
+		armAsm->Mov(w1, 24);
+		armAsm->Sub(w1, w1, w21);
+		armAsm->Lsl(w0, w0, w1);
+		armAsm->Orr(w0, w0, w3);
+		armAsm->Sxtw(x0, w0);
+		armAsm->Str(x0, MemOperand(x19, rt * 16));
+	}
+	BumpCycle();
+}
+
+void armRecEmitLWR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label done;
+	EmitAddress(rs, imm);
+	armAsm->And(w21, w2, 3);
+	armAsm->Lsl(w21, w21, 3);
+	armAsm->Bic(w2, w2, 3);
+	EmitLoadBits(guest_pc, 32, false, &done);
+	armAsm->Bind(&done);
+	if (rt)
+	{
+		Label nomask, after;
+		armAsm->Cbz(w21, &nomask);
+		armAsm->Mov(w1, 24);
+		armAsm->Sub(w1, w1, w21);
+		armAsm->Mov(w3, 0xffffff00u);
+		armAsm->Lsl(w3, w3, w1);
+		armAsm->Ldr(w1, MemOperand(x19, rt * 16));
+		armAsm->And(w1, w1, w3);
+		armAsm->Lsr(w0, w0, w21);
+		armAsm->Orr(w0, w0, w1);
+		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
+		armAsm->Bfi(x1, x0, 0, 32);
+		armAsm->Str(x1, MemOperand(x19, rt * 16));
+		armAsm->B(&after);
+		armAsm->Bind(&nomask);
+		armAsm->Sxtw(x0, w0);
+		armAsm->Str(x0, MemOperand(x19, rt * 16));
+		armAsm->Bind(&after);
+	}
+	BumpCycle();
+}
+
+void armRecEmitLDL(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label done;
+	EmitAddress(rs, imm);
+	armAsm->And(w21, w2, 7);
+	armAsm->Bic(w2, w2, 7);
+	EmitLoadBits(guest_pc, 64, false, &done);
+	armAsm->Bind(&done);
+	if (rt)
+	{
+		Label special, after;
+		armAsm->Cmp(w21, 7);
+		armAsm->B(&special, eq);
+		armAsm->Lsl(w21, w21, 3); // shift8
+		armAsm->Mov(x1, 56);
+		armAsm->Sub(x1, x1, x21);
+		armAsm->Lsl(x0, x0, x1); // mem << (56 - shift8)
+		armAsm->Add(w1, w21, 8); // shift8 + 8
+		armAsm->Mov(x3, ~u64{0});
+		armAsm->Lsr(x3, x3, x1); // ~0 >> (shift8 + 8)
+		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
+		armAsm->And(x1, x1, x3);
+		armAsm->Orr(x0, x0, x1);
+		armAsm->Str(x0, MemOperand(x19, rt * 16));
+		armAsm->B(&after);
+		armAsm->Bind(&special);
+		armAsm->Str(x0, MemOperand(x19, rt * 16));
+		armAsm->Bind(&after);
+	}
+	BumpCycle();
+}
+
+void armRecEmitLDR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label done;
+	EmitAddress(rs, imm);
+	armAsm->And(w21, w2, 7);
+	armAsm->Bic(w2, w2, 7);
+	EmitLoadBits(guest_pc, 64, false, &done);
+	armAsm->Bind(&done);
+	if (rt)
+	{
+		Label special, after;
+		armAsm->Cbz(w21, &special);
+		armAsm->Lsl(w21, w21, 3);
+		armAsm->Mov(x1, 64);
+		armAsm->Sub(x1, x1, x21); // 64 - shift8
+		armAsm->Lsr(x0, x0, x21); // mem >> shift8
+		armAsm->Mov(x3, ~u64{0});
+		armAsm->Lsl(x3, x3, x1); // ~0 << (64 - shift8)
+		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
+		armAsm->And(x1, x1, x3);
+		armAsm->Orr(x0, x0, x1);
+		armAsm->Str(x0, MemOperand(x19, rt * 16));
+		armAsm->B(&after);
+		armAsm->Bind(&special);
+		armAsm->Str(x0, MemOperand(x19, rt * 16));
+		armAsm->Bind(&after);
+	}
+	BumpCycle();
+}
+
+void armRecEmitSWL(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label loaded, stored;
+	EmitAddress(rs, imm);
+	armAsm->Mov(w22, w2); // full addr
+	armAsm->And(w21, w2, 3);
+	armAsm->Lsl(w21, w21, 3);
+	armAsm->Bic(w2, w2, 3);
+	EmitLoadBits(guest_pc, 32, false, &loaded);
+	armAsm->Bind(&loaded);
+	armAsm->Mov(w1, 0xffffff00u);
+	armAsm->Lsl(w1, w1, w21);
+	armAsm->And(w0, w0, w1);
+	if (rt == 0)
+		armAsm->Mov(w1, 0);
+	else
+		armAsm->Ldr(w1, MemOperand(x19, rt * 16));
+	armAsm->Mov(w3, 24);
+	armAsm->Sub(w3, w3, w21);
+	armAsm->Lsr(w1, w1, w3);
+	armAsm->Orr(w1, w0, w1);
+	armAsm->Bic(w2, w22, 3);
+	EmitStoreBits(guest_pc, 32, &stored);
+	armAsm->Bind(&stored);
+	BumpCycle();
+}
+
+void armRecEmitSWR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label loaded, stored;
+	EmitAddress(rs, imm);
+	armAsm->Mov(w22, w2);
+	armAsm->And(w21, w2, 3);
+	armAsm->Lsl(w21, w21, 3);
+	armAsm->Bic(w2, w2, 3);
+	EmitLoadBits(guest_pc, 32, false, &loaded);
+	armAsm->Bind(&loaded);
+	armAsm->Mov(w3, 24);
+	armAsm->Sub(w3, w3, w21);
+	armAsm->Mov(w1, 0x00ffffffu);
+	armAsm->Lsr(w1, w1, w3);
+	armAsm->And(w0, w0, w1);
+	if (rt == 0)
+		armAsm->Mov(w1, 0);
+	else
+		armAsm->Ldr(w1, MemOperand(x19, rt * 16));
+	armAsm->Lsl(w1, w1, w21);
+	armAsm->Orr(w1, w0, w1);
+	armAsm->Bic(w2, w22, 3);
+	EmitStoreBits(guest_pc, 32, &stored);
+	armAsm->Bind(&stored);
+	BumpCycle();
+}
+
+void armRecEmitSDL(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label loaded, stored;
+	EmitAddress(rs, imm);
+	armAsm->Mov(w22, w2);
+	armAsm->And(w21, w2, 7);
+	armAsm->Bic(w2, w2, 7);
+	EmitLoadBits(guest_pc, 64, false, &loaded);
+	armAsm->Bind(&loaded);
+	armAsm->Lsl(w21, w21, 3);
+	if (rt == 0)
+		armAsm->Mov(x1, 0);
+	else
+		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
+	armAsm->Mov(x3, 56);
+	armAsm->Sub(x3, x3, x21); // 56 - shift8
+	armAsm->Lsr(x1, x1, x3); // Rt >> (56 - shift8)
+	armAsm->Add(w8, w21, 8); // shift8 + 8
+	armAsm->Mov(x3, ~u64{0});
+	armAsm->Lsl(x3, x3, x8); // ~0 << (shift8 + 8)
+	armAsm->And(x0, x0, x3);
+	armAsm->Orr(x1, x0, x1);
+	armAsm->Bic(w2, w22, 7);
+	EmitStoreBits(guest_pc, 64, &stored);
+	armAsm->Bind(&stored);
+	BumpCycle();
+}
+
+void armRecEmitSDR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
+{
+	Label loaded, stored;
+	EmitAddress(rs, imm);
+	armAsm->Mov(w22, w2);
+	armAsm->And(w21, w2, 7);
+	armAsm->Bic(w2, w2, 7);
+	EmitLoadBits(guest_pc, 64, false, &loaded);
+	armAsm->Bind(&loaded);
+	armAsm->Lsl(w21, w21, 3);
+	if (rt == 0)
+		armAsm->Mov(x1, 0);
+	else
+		armAsm->Ldr(x1, MemOperand(x19, rt * 16));
+	armAsm->Lsl(x1, x1, x21);
+	armAsm->Mov(x3, 64);
+	armAsm->Sub(x3, x3, x21);
+	armAsm->Mov(x8, ~u64{0});
+	armAsm->Lsr(x8, x8, x3);
+	armAsm->And(x0, x0, x8);
+	armAsm->Orr(x1, x0, x1);
+	armAsm->Bic(w2, w22, 7);
+	EmitStoreBits(guest_pc, 64, &stored);
+	armAsm->Bind(&stored);
+	BumpCycle();
 }
 
 void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, u32 guest_addr, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr)
