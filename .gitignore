@@ -28,6 +28,7 @@ pcsx2.snapshot_*
 svnrev.h
 
 /build*
+!/build-apple-silicon.sh
 /obj-*
 *.obj
 
@@ -112,6 +113,8 @@ oprofile_data/
 /deps-build
 /deps
 /deps-arm64
+/.deps
+/.deps-src
 /gammaray-build
 /gammaray
 /ipch

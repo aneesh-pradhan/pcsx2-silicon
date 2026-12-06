@@ -107,7 +107,7 @@ jobs:
       - name: Build Dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
-          .github/workflows/scripts/macos/build-dependencies${{ case(inputs.arch == 'x86-64', '', '-universal') }}.sh "$HOME/deps"
+          .github/workflows/scripts/macos/build-dependencies${{ case(inputs.arch == 'x86-64', '', '-arm64') }}.sh "$HOME/deps"
 
       - name: Download patches
         run: |
@@ -202,8 +202,11 @@ jobs:
           # passing the issuer id, key, etc through arguments.
           app_store_connect_api_key_json_file: 'key.json'
 
+      - name: Ad-hoc sign
+        if: ${{ !(inputs.sign_and_notarize == true && env.SIGN_KEY) }}
+        run: codesign --force --deep --sign - PCSX2.app
+
       - name: Zip Build Artifacts
-        if: inputs.arch == 'x86-64'
         run: |
           TAG="$(git tag --points-at HEAD)"
           if [ -z "$TAG" ]; then
@@ -217,7 +220,6 @@ jobs:
           cp "${{ steps.artifact-metadata.outputs.artifact-name }}.tar.xz" ci-artifacts/macOS.tar.xz
 
       - name: Upload Artifact
-        if: inputs.arch == 'x86-64'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.artifact-metadata.outputs.artifact-name }}
