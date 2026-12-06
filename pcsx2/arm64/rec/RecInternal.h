@@ -12,8 +12,11 @@ void armRecEmitLoad(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits, bool sign_e
 void armRecEmitStore(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits);
 void armRecEmitLoad128(u32 guest_pc, u32 rs, u32 rt, s32 imm);
 void armRecEmitStore128(u32 guest_pc, u32 rs, u32 rt, s32 imm);
+void armRecEmitLQC2(u32 guest_pc, u32 rs, u32 ft, s32 imm);
+void armRecEmitSQC2(u32 guest_pc, u32 rs, u32 ft, s32 imm);
 
 // Unaligned LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR. x21/x22 park shift/addr across mem calls.
+// SDL/SDR stay on atomic C helpers for now (inline RMW still breaks GT4).
 void armRecEmitLWL(u32 guest_pc, u32 rs, u32 rt, s32 imm);
 void armRecEmitLWR(u32 guest_pc, u32 rs, u32 rt, s32 imm);
 void armRecEmitLDL(u32 guest_pc, u32 rs, u32 rt, s32 imm);

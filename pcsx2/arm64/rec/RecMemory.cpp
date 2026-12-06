@@ -7,16 +7,16 @@
 #include "Config.h"
 #include "Memory.h"
 #include "R5900.h"
+#include "VU.h"
 #include "vtlb.h"
 
+void vu0Sync();
+
 #include "common/Assertions.h"
-#include "common/Console.h"
 #include "common/HostSys.h"
 
 #include <cstring>
 #include <unordered_map>
-
-void eeRecAddressError(u32 addr, u32 store);
 
 using vtlb_private::vtlbdata;
 
@@ -109,27 +109,6 @@ namespace
 			armAsm->Add(w2, w2, imm);
 	}
 
-	void EmitAlignment(u32 bits, bool store)
-	{
-		u32 mask = 0;
-		if (bits == 16)
-			mask = 1;
-		else if (bits == 32)
-			mask = 3;
-		else if (bits == 64)
-			mask = 7;
-		if (!mask)
-			return;
-
-		Label ok;
-		armAsm->Tst(w2, mask);
-		armAsm->B(&ok, eq);
-		armAsm->Mov(w0, w2);
-		armAsm->Mov(w1, store ? 1 : 0);
-		armEmitCall(reinterpret_cast<const void*>(&eeRecAddressError));
-		armAsm->Bind(&ok);
-	}
-
 	void PatchToStub(uptr code_address, u8* stub)
 	{
 		const s64 disp = (reinterpret_cast<s64>(stub) - static_cast<s64>(code_address)) >> 2;
@@ -143,11 +122,10 @@ namespace
 	}
 }
 
-void eeRecAddressError(u32 addr, u32 store)
-{
-	Console.Error("Address Error, addr=0x%08x [%s]", addr, store ? "store" : "load");
-	Cpu->CancelInstruction();
-}
+// No EmitAlignment/CancelInstruction on LH/LW/LD/SH/SW/SD: interpreter logs
+// Address Error + cancels, but x86/ARMSX2 recs just access (host allows
+// unaligned). Checking here caused scratchpad 0x700004x1 noise under EE rec.
+// Real AdEL is still a PCSX2 TODO. Needs proper testing if AdEL lands.
 
 void eeBackpatchLoad(uptr retaddr, u64* out_value)
 {
@@ -290,7 +268,6 @@ void armRecEmitLoad(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits, bool sign_e
 {
 	Label done;
 	EmitAddress(rs, imm);
-	EmitAlignment(bits, false);
 	EmitLoadBits(guest_pc, bits, sign_extend, &done);
 	armAsm->Bind(&done);
 	StoreResult(rt);
@@ -301,7 +278,6 @@ void armRecEmitStore(u32 guest_pc, u32 rs, u32 rt, s32 imm, u32 bits)
 {
 	Label done;
 	EmitAddress(rs, imm);
-	EmitAlignment(bits, true);
 	if (rt == 0)
 		armAsm->Mov(x1, 0);
 	else if (bits <= 32)
@@ -401,6 +377,84 @@ void armRecEmitStore128(u32 guest_pc, u32 rs, u32 rt, s32 imm)
 	armAsm->Ldr(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
 	armAsm->Add(x20, x20, 1);
 	armAsm->Str(x20, MemOperand(x19, offsetof(cpuRegisters, cycle)));
+}
+
+// LQC2/SQC2: vu0Sync then 128-bit mem ↔ VU0.VF[ft]. Needs proper testing.
+void armRecEmitLQC2(u32 guest_pc, u32 rs, u32 ft, s32 imm)
+{
+	(void)guest_pc;
+	armEmitCall(reinterpret_cast<const void*>(&vu0Sync));
+	Label slow, done, after;
+	EmitAddress(rs, imm);
+	armAsm->Bic(x2, x2, 0xf);
+
+	armMoveAddressToReg(x4, &vtlbdata.vmap);
+	armAsm->Ldr(x4, MemOperand(x4));
+	armAsm->Lsr(x3, x2, vtlb_private::VTLB_PAGE_BITS);
+	armAsm->Ldr(x4, MemOperand(x4, x3, LSL, 3));
+	armAsm->Add(x5, x4, x2);
+	armAsm->Tbnz(x5, 63, &slow);
+	{
+		SingleEmissionCheckScope guard(armAsm);
+		armAsm->ldr(q0, MemOperand(x5));
+	}
+	armAsm->B(&done);
+
+	armAsm->Bind(&slow);
+	armAsm->Mov(w0, w2);
+	if (ft)
+		armMoveAddressToReg(x1, &VU0.VF[ft]);
+	else
+		armMoveAddressToReg(x1, &s_dummy128);
+	armEmitCall(reinterpret_cast<const void*>(&SlowLoad128));
+	armAsm->B(&after);
+
+	armAsm->Bind(&done);
+	if (ft)
+	{
+		armMoveAddressToReg(x1, &VU0.VF[ft]);
+		armAsm->Str(q0, MemOperand(x1));
+	}
+	armAsm->Bind(&after);
+	BumpCycle();
+}
+
+void armRecEmitSQC2(u32 guest_pc, u32 rs, u32 ft, s32 imm)
+{
+	(void)guest_pc;
+	armEmitCall(reinterpret_cast<const void*>(&vu0Sync));
+	Label slow, done;
+	EmitAddress(rs, imm);
+	armAsm->Bic(x2, x2, 0xf);
+	if (ft == 0)
+		armAsm->Eor(q1.V16B(), q1.V16B(), q1.V16B());
+	else
+	{
+		armMoveAddressToReg(x1, &VU0.VF[ft]);
+		armAsm->Ldr(q1, MemOperand(x1));
+	}
+
+	armMoveAddressToReg(x4, &vtlbdata.vmap);
+	armAsm->Ldr(x4, MemOperand(x4));
+	armAsm->Lsr(x3, x2, vtlb_private::VTLB_PAGE_BITS);
+	armAsm->Ldr(x4, MemOperand(x4, x3, LSL, 3));
+	armAsm->Add(x5, x4, x2);
+	armAsm->Tbnz(x5, 63, &slow);
+	{
+		SingleEmissionCheckScope guard(armAsm);
+		armAsm->str(q1, MemOperand(x5));
+	}
+	armAsm->B(&done);
+
+	armAsm->Bind(&slow);
+	armAsm->Sub(sp, sp, 16);
+	armAsm->Str(q1, MemOperand(sp));
+	armAsm->Mov(w0, w2);
+	armAsm->Mov(x1, sp);
+	armEmitCall(reinterpret_cast<const void*>(&SlowStore128));
+	armAsm->Add(sp, sp, 16);
+	armAsm->Bind(&done);
+	BumpCycle();
 }
 
 // Unaligned word/dword RMW. Formulas match interpreter + ARMSX2/yaps2 arm64
@@ -582,8 +636,10 @@ void armRecEmitSWR(u32 guest_pc, u32 rs, u32 rt, s32 imm)
 
 namespace
 {
-	// Matches R5900OpcodeImpl.cpp SDL/SDR exactly. Inline JIT RMW still misbehaves
-	// on GT4 (needs proper testing); helper keeps the rec dispatch native-shaped.
+	// Single C RMW matching R5900OpcodeImpl. Inline JIT RMW (EmitLoadBits+merge+
+	// EmitStoreBits, or split C read/merge/write) still TLB-storms GT4 after ELF —
+	// possible mid-op re-entry window vs atomic helper; ARMSX2 keeps fastmem LDR+
+	// merge+STR branch-free with no C between. Needs proper testing before re-inline.
 	static const u64 SDL_MASK[8] = {
 		0xffffffffffffff00ULL, 0xffffffffffff0000ULL, 0xffffffffff000000ULL, 0xffffffff00000000ULL,
 		0xffffff0000000000ULL, 0xffff000000000000ULL, 0xff00000000000000ULL, 0x0000000000000000ULL};
@@ -611,7 +667,6 @@ namespace
 
 	void EmitUnalignedStoreDoubleHelper(u32 rs, u32 rt, s32 imm, void (*fn)(u32, u64))
 	{
-		(void)imm;
 		EmitAddress(rs, imm);
 		armAsm->Mov(w0, w2);
 		if (rt == 0)

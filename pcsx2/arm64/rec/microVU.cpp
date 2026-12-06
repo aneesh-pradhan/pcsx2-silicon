@@ -47,44 +47,374 @@ namespace
 		return value;
 	}
 
+	void LoadVF(float out[4], const VECTOR& vf, uint vu_index)
+	{
+		for (int i = 0; i < 4; i++)
+			out[i] = VuFlush(vf.UL[i], vu_index);
+	}
+
+	void WriteMAC(VURegs* VU, VECTOR* dst, const float rs[4], const bool mask[4])
+	{
+		if (mask[0])
+			dst->i.x = VU_MACx_UPDATE(VU, rs[0]);
+		else
+			VU_MACx_CLEAR(VU);
+		if (mask[1])
+			dst->i.y = VU_MACy_UPDATE(VU, rs[1]);
+		else
+			VU_MACy_CLEAR(VU);
+		if (mask[2])
+			dst->i.z = VU_MACz_UPDATE(VU, rs[2]);
+		else
+			VU_MACz_CLEAR(VU);
+		if (mask[3])
+			dst->i.w = VU_MACw_UPDATE(VU, rs[3]);
+		else
+			VU_MACw_CLEAR(VU);
+		VU_STAT_UPDATE(VU);
+	}
+
+	// NEON FMAC helpers for the GT4-hot upper ops (MULq/MULA*/MADD*/OPMULA/…).
+	// Still runs inside the interpreter Body/stall path — Stage 3 block rec later.
+	// Needs proper testing.
 	bool NativeUpper(VURegs* VU)
 	{
-		const u32 op = VU->code & 0x3f;
-		if (op != 0x28 && op != 0x2a && op != 0x2c)
-			return false;
-
 		const u32 code = VU->code;
+		const u32 op = code & 0x3f;
 		const u32 fd = (code >> 6) & 31;
 		const u32 fs = (code >> 11) & 31;
 		const u32 ft = (code >> 16) & 31;
-		const bool bx = (code >> 24) & 1;
-		const bool by = (code >> 23) & 1;
-		const bool bz = (code >> 22) & 1;
-		const bool bw = (code >> 21) & 1;
+		const bool mask[4] = {
+			((code >> 24) & 1u) != 0,
+			((code >> 23) & 1u) != 0,
+			((code >> 22) & 1u) != 0,
+			((code >> 21) & 1u) != 0,
+		};
+		const uint vu_index = (VU == &VU1) ? 1 : 0;
 
 		alignas(16) float as[4];
 		alignas(16) float bs[4];
 		alignas(16) float rs[4];
-		const uint vu_index = (VU == &VU1) ? 1 : 0;
-		for (int i = 0; i < 4; i++)
+		alignas(16) float accs[4];
+		VECTOR discard{};
+		VECTOR* dst_vf = fd ? &VU->VF[fd] : &discard;
+
+		auto broadcast_ft = [&](u32 bits) {
+			const float s = VuFlush(bits, vu_index);
+			bs[0] = bs[1] = bs[2] = bs[3] = s;
+		};
+
+		enum class Kind : u8
 		{
-			as[i] = VuFlush(VU->VF[fs].UL[i], vu_index);
-			bs[i] = VuFlush(VU->VF[ft].UL[i], vu_index);
+			None,
+			Add,
+			Sub,
+			Mul,
+			Madd,
+			Msub,
+			OpMula,
+			OpMsub,
+		};
+		Kind kind = Kind::None;
+		bool to_acc = false;
+		bool have_b = false;
+
+		// Direct upper table (0x00-0x2f).
+		if (op <= 0x2f)
+		{
+			switch (op)
+			{
+				case 0x00: case 0x01: case 0x02: case 0x03: // ADDx..w
+					kind = Kind::Add;
+					broadcast_ft(VU->VF[ft].UL[op & 3]);
+					have_b = true;
+					break;
+				case 0x04: case 0x05: case 0x06: case 0x07: // SUBx..w
+					kind = Kind::Sub;
+					broadcast_ft(VU->VF[ft].UL[op & 3]);
+					have_b = true;
+					break;
+				case 0x08: case 0x09: case 0x0a: case 0x0b: // MADDx..w
+					kind = Kind::Madd;
+					broadcast_ft(VU->VF[ft].UL[op & 3]);
+					have_b = true;
+					break;
+				case 0x0c: case 0x0d: case 0x0e: case 0x0f: // MSUBx..w
+					kind = Kind::Msub;
+					broadcast_ft(VU->VF[ft].UL[op & 3]);
+					have_b = true;
+					break;
+				case 0x18: case 0x19: case 0x1a: case 0x1b: // MULx..w
+					kind = Kind::Mul;
+					broadcast_ft(VU->VF[ft].UL[op & 3]);
+					have_b = true;
+					break;
+				case 0x1c: // MULq
+					kind = Kind::Mul;
+					broadcast_ft(VU->VI[REG_Q].UL);
+					have_b = true;
+					break;
+				case 0x1e: // MULi
+					kind = Kind::Mul;
+					broadcast_ft(VU->VI[REG_I].UL);
+					have_b = true;
+					break;
+				case 0x20: // ADDq
+					kind = Kind::Add;
+					broadcast_ft(VU->VI[REG_Q].UL);
+					have_b = true;
+					break;
+				case 0x21: // MADDq
+					kind = Kind::Madd;
+					broadcast_ft(VU->VI[REG_Q].UL);
+					have_b = true;
+					break;
+				case 0x22: // ADDi — TriAce addsub hack path; leave to interp
+					return false;
+				case 0x23: // MADDi
+					kind = Kind::Madd;
+					broadcast_ft(VU->VI[REG_I].UL);
+					have_b = true;
+					break;
+				case 0x24: // SUBq
+					kind = Kind::Sub;
+					broadcast_ft(VU->VI[REG_Q].UL);
+					have_b = true;
+					break;
+				case 0x25: // MSUBq
+					kind = Kind::Msub;
+					broadcast_ft(VU->VI[REG_Q].UL);
+					have_b = true;
+					break;
+				case 0x26: // SUBi — same TriAce concern
+					return false;
+				case 0x27: // MSUBi
+					kind = Kind::Msub;
+					broadcast_ft(VU->VI[REG_I].UL);
+					have_b = true;
+					break;
+				case 0x28: // ADD
+					kind = Kind::Add;
+					break;
+				case 0x29: // MADD
+					kind = Kind::Madd;
+					break;
+				case 0x2a: // MUL
+					kind = Kind::Mul;
+					break;
+				case 0x2c: // SUB
+					kind = Kind::Sub;
+					break;
+				case 0x2d: // MSUB
+					kind = Kind::Msub;
+					break;
+				case 0x2e: // OPMSUB
+					kind = Kind::OpMsub;
+					break;
+				default:
+					return false;
+			}
 		}
+		else if (op >= 0x3c && op <= 0x3f)
+		{
+			// FD_00..11 secondary decode via (code >> 6) & 0x1f.
+			const u32 sub = (code >> 6) & 0x1f;
+			const u32 bc = op - 0x3c; // 0=x,1=y,2=z,3=w for *Abc forms
+			to_acc = true;
+			switch (sub)
+			{
+				case 0: // ADDAx..w
+					kind = Kind::Add;
+					broadcast_ft(VU->VF[ft].UL[bc]);
+					have_b = true;
+					break;
+				case 1: // SUBAx..w
+					kind = Kind::Sub;
+					broadcast_ft(VU->VF[ft].UL[bc]);
+					have_b = true;
+					break;
+				case 2: // MADDAx..w
+					kind = Kind::Madd;
+					broadcast_ft(VU->VF[ft].UL[bc]);
+					have_b = true;
+					break;
+				case 3: // MSUBAx..w
+					kind = Kind::Msub;
+					broadcast_ft(VU->VF[ft].UL[bc]);
+					have_b = true;
+					break;
+				case 6: // MULAx..w
+					kind = Kind::Mul;
+					broadcast_ft(VU->VF[ft].UL[bc]);
+					have_b = true;
+					break;
+				case 7:
+					if (op == 0x3c)
+					{
+						// MULAq
+						kind = Kind::Mul;
+						broadcast_ft(VU->VI[REG_Q].UL);
+						have_b = true;
+					}
+					else if (op == 0x3e)
+					{
+						// MULAi
+						kind = Kind::Mul;
+						broadcast_ft(VU->VI[REG_I].UL);
+						have_b = true;
+					}
+					else
+						return false; // ABS / CLIP
+					break;
+				case 8:
+					if (op == 0x3c)
+					{
+						// ADDAq
+						kind = Kind::Add;
+						broadcast_ft(VU->VI[REG_Q].UL);
+						have_b = true;
+					}
+					else if (op == 0x3d)
+					{
+						// MADDAq
+						kind = Kind::Madd;
+						broadcast_ft(VU->VI[REG_Q].UL);
+						have_b = true;
+					}
+					else if (op == 0x3e)
+					{
+						// ADDAi
+						kind = Kind::Add;
+						broadcast_ft(VU->VI[REG_I].UL);
+						have_b = true;
+					}
+					else if (op == 0x3f)
+					{
+						// MADDAi
+						kind = Kind::Madd;
+						broadcast_ft(VU->VI[REG_I].UL);
+						have_b = true;
+					}
+					else
+						return false;
+					break;
+				case 9:
+					if (op == 0x3c)
+					{
+						kind = Kind::Sub;
+						broadcast_ft(VU->VI[REG_Q].UL);
+						have_b = true;
+					}
+					else if (op == 0x3d)
+					{
+						kind = Kind::Msub;
+						broadcast_ft(VU->VI[REG_Q].UL);
+						have_b = true;
+					}
+					else if (op == 0x3e)
+					{
+						// SUBAi
+						kind = Kind::Sub;
+						broadcast_ft(VU->VI[REG_I].UL);
+						have_b = true;
+					}
+					else if (op == 0x3f)
+					{
+						kind = Kind::Msub;
+						broadcast_ft(VU->VI[REG_I].UL);
+						have_b = true;
+					}
+					else
+						return false;
+					break;
+				case 10: // ADDA / MADDA / MULA
+					if (op == 0x3c)
+						kind = Kind::Add;
+					else if (op == 0x3d)
+						kind = Kind::Madd;
+					else if (op == 0x3e)
+						kind = Kind::Mul;
+					else
+						return false;
+					break;
+				case 11: // SUBA / MSUBA / OPMULA
+					if (op == 0x3c)
+						kind = Kind::Sub;
+					else if (op == 0x3d)
+						kind = Kind::Msub;
+					else if (op == 0x3e)
+						kind = Kind::OpMula;
+					else
+						return false;
+					break;
+				default:
+					return false;
+			}
+		}
+		else
+			return false;
+
+		LoadVF(as, VU->VF[fs], vu_index);
+		if (!have_b && kind != Kind::OpMula && kind != Kind::OpMsub)
+			LoadVF(bs, VU->VF[ft], vu_index);
+
+		VECTOR* dst = to_acc ? &VU->ACC : dst_vf;
 		const float32x4_t a = vld1q_f32(as);
 		const float32x4_t b = vld1q_f32(bs);
-		const float32x4_t c = op == 0x2a ? vmulq_f32(a, b) : op == 0x2c ? vsubq_f32(a, b) : vaddq_f32(a, b);
-		vst1q_f32(rs, c);
 
-		VECTOR local;
-		VECTOR* dst = fd ? &VU->VF[fd] : &local;
-		const bool mask[4] = {bx, by, bz, bw};
-		if (mask[0]) dst->i.x = VU_MACx_UPDATE(VU, rs[0]); else VU_MACx_CLEAR(VU);
-		if (mask[1]) dst->i.y = VU_MACy_UPDATE(VU, rs[1]); else VU_MACy_CLEAR(VU);
-		if (mask[2]) dst->i.z = VU_MACz_UPDATE(VU, rs[2]); else VU_MACz_CLEAR(VU);
-		if (mask[3]) dst->i.w = VU_MACw_UPDATE(VU, rs[3]); else VU_MACw_CLEAR(VU);
-		VU_STAT_UPDATE(VU);
-		return true;
+		switch (kind)
+		{
+			case Kind::Add:
+				vst1q_f32(rs, vaddq_f32(a, b));
+				WriteMAC(VU, dst, rs, mask);
+				return true;
+			case Kind::Sub:
+				vst1q_f32(rs, vsubq_f32(a, b));
+				WriteMAC(VU, dst, rs, mask);
+				return true;
+			case Kind::Mul:
+				vst1q_f32(rs, vmulq_f32(a, b));
+				WriteMAC(VU, dst, rs, mask);
+				return true;
+			case Kind::Madd:
+			{
+				LoadVF(accs, VU->ACC, vu_index);
+				const float32x4_t acc = vld1q_f32(accs);
+				vst1q_f32(rs, vmlaq_f32(acc, a, b)); // acc + a*b
+				WriteMAC(VU, dst, rs, mask);
+				return true;
+			}
+			case Kind::Msub:
+			{
+				LoadVF(accs, VU->ACC, vu_index);
+				const float32x4_t acc = vld1q_f32(accs);
+				vst1q_f32(rs, vmlsq_f32(acc, a, b)); // acc - a*b
+				WriteMAC(VU, dst, rs, mask);
+				return true;
+			}
+			case Kind::OpMula:
+			{
+				// ACC.x = Fs.y*Ft.z; ACC.y = Fs.z*Ft.x; ACC.z = Fs.x*Ft.y
+				LoadVF(bs, VU->VF[ft], vu_index);
+				VU->ACC.i.x = VU_MACx_UPDATE(VU, as[1] * bs[2]);
+				VU->ACC.i.y = VU_MACy_UPDATE(VU, as[2] * bs[0]);
+				VU->ACC.i.z = VU_MACz_UPDATE(VU, as[0] * bs[1]);
+				VU_STAT_UPDATE(VU);
+				return true;
+			}
+			case Kind::OpMsub:
+			{
+				LoadVF(bs, VU->VF[ft], vu_index);
+				LoadVF(accs, VU->ACC, vu_index);
+				dst_vf->i.x = VU_MACx_UPDATE(VU, accs[0] - as[1] * bs[2]);
+				dst_vf->i.y = VU_MACy_UPDATE(VU, accs[1] - as[2] * bs[0]);
+				dst_vf->i.z = VU_MACz_UPDATE(VU, accs[2] - as[0] * bs[1]);
+				VU_STAT_UPDATE(VU);
+				return true;
+			}
+			default:
+				return false;
+		}
 	}
 
 	void ExecUpper(VURegs* VU, u32* ptr, bool vu1)

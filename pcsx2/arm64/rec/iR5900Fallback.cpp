@@ -41,9 +41,7 @@ void recMTSA() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::MTSA); }
 void recMTSAB() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::MTSAB); }
 void recMTSAH() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::MTSAH); }
 void recLWC1() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::LWC1); }
-void recLQC2() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::LQC2); }
 void recSWC1() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::SWC1); }
-void recSQC2() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::SQC2); }
 
 namespace MMI {
 void recPLZCW() { eeEmitInterpreterCall(&R5900::Interpreter::OpcodeImpl::MMI::PLZCW); }

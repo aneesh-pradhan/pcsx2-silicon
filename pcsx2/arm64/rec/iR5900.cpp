@@ -838,6 +838,8 @@ void recSH() { armRecEmitStore(s_ee_pc, _Rs_, _Rt_, _Imm_, 16); }
 void recSW() { armRecEmitStore(s_ee_pc, _Rs_, _Rt_, _Imm_, 32); }
 void recSD() { armRecEmitStore(s_ee_pc, _Rs_, _Rt_, _Imm_, 64); }
 void recSQ() { armRecEmitStore128(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recLQC2() { armRecEmitLQC2(s_ee_pc, _Rs_, _Rt_, _Imm_); }
+void recSQC2() { armRecEmitSQC2(s_ee_pc, _Rs_, _Rt_, _Imm_); }
 
 void recLWL() { armRecEmitLWL(s_ee_pc, _Rs_, _Rt_, _Imm_); }
 void recLWR() { armRecEmitLWR(s_ee_pc, _Rs_, _Rt_, _Imm_); }
@@ -1030,8 +1032,29 @@ void armRecMultDivSelfTest()
 
 void armRecUnalignedSelfTest()
 {
-	// vtlb guest loads are not fault-safe during recReserve; BIOS boot covers
-	// these paths. Needs proper testing with a post-map harness later.
+	// Branch-free SDL/SDR merge vs interpreter tables (no vtlb needed).
+	static const u64 SDL_MASK[8] = {
+		0xffffffffffffff00ULL, 0xffffffffffff0000ULL, 0xffffffffff000000ULL, 0xffffffff00000000ULL,
+		0xffffff0000000000ULL, 0xffff000000000000ULL, 0xff00000000000000ULL, 0x0000000000000000ULL};
+	static const u64 SDR_MASK[8] = {
+		0x0000000000000000ULL, 0x00000000000000ffULL, 0x000000000000ffffULL, 0x0000000000ffffffULL,
+		0x00000000ffffffffULL, 0x000000ffffffffffULL, 0x0000ffffffffffffULL, 0x00ffffffffffffffULL};
+	static const u8 SDL_SHIFT[8] = {56, 48, 40, 32, 24, 16, 8, 0};
+	static const u8 SDR_SHIFT[8] = {0, 8, 16, 24, 32, 40, 48, 56};
+	constexpr u64 ones = ~u64{0};
+	constexpr u64 rt = 0x0123456789abcdefULL;
+	constexpr u64 mem = 0xfedcba9876543210ULL;
+	for (u32 a = 0; a < 8; a++)
+	{
+		const u64 sdl_s = static_cast<u64>((~a) & 7) * 8;
+		const u64 sdr_s = static_cast<u64>(a & 7) * 8;
+		const u64 sdl_bf = (rt >> sdl_s) | (mem & ~(ones >> sdl_s));
+		const u64 sdr_bf = (rt << sdr_s) | (mem & ~(ones << sdr_s));
+		const u64 sdl_h = (rt >> SDL_SHIFT[a]) | (mem & SDL_MASK[a]);
+		const u64 sdr_h = (rt << SDR_SHIFT[a]) | (mem & SDR_MASK[a]);
+		if (sdl_bf != sdl_h || sdr_bf != sdr_h || sdl_s != SDL_SHIFT[a] || sdr_s != SDR_SHIFT[a])
+			Console.Error("arm64 unaligned SDL/SDR self-test failed at align %u", a);
+	}
 }
 
 static void recReserve()
